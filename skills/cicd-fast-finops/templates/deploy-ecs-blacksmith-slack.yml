@@ -1,0 +1,267 @@
+name: Deploy Service to ECS (Blacksmith + Live Slack Card)
+
+on:
+  push:
+    branches: [develop, main]
+    paths:
+      - 'apps/web/**'
+      - 'packages/**'
+      - 'Dockerfile.web'
+      - '.github/workflows/deploy-web.yml'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: deploy-web-${{ github.ref }}
+  # Cancel superseded dev deploys; never interrupt an in-flight production rollout
+  cancel-in-progress: ${{ github.ref_name != 'main' }}
+
+env:
+  AWS_REGION: ap-northeast-2
+  ECR_REPOSITORY: app-web
+  SERVICE_NAME: Web
+
+jobs:
+  deploy:
+    name: Build and Deploy Web
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 15
+    environment: ${{ github.ref_name == 'main' && 'production' || 'development' }}
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Resolve target environment by branch
+        id: target
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          echo "total_start=$(date +%s)" >> "$GITHUB_OUTPUT"
+          if [ "$REF_NAME" = "main" ]; then
+            echo "ECS_CLUSTER=app-prod-cluster" >> "$GITHUB_ENV"
+            echo "ECS_SERVICE=app-prod-web" >> "$GITHUB_ENV"
+            echo "TASK_DEFINITION_FAMILY=app-prod-web" >> "$GITHUB_ENV"
+            echo "CONTAINER_NAME=app-prod-web" >> "$GITHUB_ENV"
+            echo "HEALTH_URL=https://example.com/" >> "$GITHUB_ENV"
+          else
+            echo "ECS_CLUSTER=app-dev-cluster" >> "$GITHUB_ENV"
+            echo "ECS_SERVICE=app-dev-web" >> "$GITHUB_ENV"
+            echo "TASK_DEFINITION_FAMILY=app-dev-web" >> "$GITHUB_ENV"
+            echo "CONTAINER_NAME=app-dev-web" >> "$GITHUB_ENV"
+            echo "HEALTH_URL=https://dev.example.com/" >> "$GITHUB_ENV"
+          fi
+
+      - name: Checkout repository (blobless, SHA-pinned, no persisted credentials)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          filter: blob:none
+          fetch-depth: 1
+
+      - name: Read commit subject
+        id: commit
+        run: echo "message=$(git log --format=%s -1)" >> "$GITHUB_OUTPUT"
+
+      - name: Notify Slack - Deploy Started (posts single live-updating card)
+        id: slack
+        if: vars.SLACK_ENABLED == 'true'
+        env:
+          SLACK_ENABLED: ${{ vars.SLACK_ENABLED }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL_ID: ${{ vars.SLACK_CHANNEL_ID }}
+          TARGET_SERVICE: ${{ env.ECS_SERVICE }}
+          COMMIT_MSG: ${{ steps.commit.outputs.message }}
+          PROGRESS_TEXT: ':loading: *초기화* : AWS OIDC 인증 및 ECR 로그인 중...'
+        run: node .github/scripts/slack-notify.mjs --mode started
+
+      - name: Record init start
+        id: t-init
+        run: echo "start=$(date +%s)" >> "$GITHUB_OUTPUT"
+
+      - name: Configure AWS credentials (OIDC, SHA-pinned)
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR (SHA-pinned)
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2
+
+      - name: Set up Docker Buildx (Blacksmith persistent builder, SHA-pinned)
+        uses: useblacksmith/setup-docker-builder@00b770997181b0ea829a64add3dbd306fe9cfa25 # v1
+
+      - name: Update Slack - Init Complete
+        id: slack-init
+        env:
+          INIT_START: ${{ steps.t-init.outputs.start }}
+          SLACK_ENABLED: ${{ vars.SLACK_ENABLED }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL_ID: ${{ vars.SLACK_CHANNEL_ID }}
+          SLACK_TS: ${{ steps.slack.outputs.ts }}
+          TARGET_SERVICE: ${{ env.ECS_SERVICE }}
+          COMMIT_MSG: ${{ steps.commit.outputs.message }}
+        run: |
+          NOW=$(date +%s)
+          INIT_DUR="$((NOW - INIT_START))s"
+          echo "init_dur=$INIT_DUR" >> "$GITHUB_OUTPUT"
+          echo "build_start=$NOW" >> "$GITHUB_OUTPUT"
+          PROGRESS_TEXT=$(printf ':white_check_mark: *초기화* : AWS OIDC·ECR 로그인 완료 _(%s)_\n:loading: *Docker 빌드* : 이미지 빌드 및 ECR 푸시 중...' "$INIT_DUR") \
+            node .github/scripts/slack-notify.mjs --mode progress
+
+      - name: Build, tag, and push image (Blacksmith, SHA-pinned)
+        uses: useblacksmith/build-push-action@9b0579bbec7a6cad2f171596c57e7ac1e7658850 # v2
+        with:
+          context: .
+          file: Dockerfile.web
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}
+            ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:latest
+          provenance: false
+
+      - name: Update Slack - Build Complete
+        id: slack-build
+        env:
+          BUILD_START: ${{ steps.slack-init.outputs.build_start }}
+          INIT_DUR: ${{ steps.slack-init.outputs.init_dur }}
+          SLACK_ENABLED: ${{ vars.SLACK_ENABLED }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL_ID: ${{ vars.SLACK_CHANNEL_ID }}
+          SLACK_TS: ${{ steps.slack.outputs.ts }}
+          TARGET_SERVICE: ${{ env.ECS_SERVICE }}
+          COMMIT_MSG: ${{ steps.commit.outputs.message }}
+        run: |
+          NOW=$(date +%s)
+          BUILD_DUR="$((NOW - BUILD_START))s"
+          echo "build_dur=$BUILD_DUR" >> "$GITHUB_OUTPUT"
+          echo "deploy_start=$NOW" >> "$GITHUB_OUTPUT"
+          PROGRESS_TEXT=$(printf ':white_check_mark: *초기화* : AWS OIDC·ECR 로그인 완료 _(%s)_\n:white_check_mark: *Docker 빌드* : 이미지 빌드·ECR 푸시 완료 _(%s)_\n:loading: *ECS 배포* : Task Definition 업데이트 중...' "$INIT_DUR" "$BUILD_DUR") \
+            node .github/scripts/slack-notify.mjs --mode progress
+
+      - name: Download current ECS task definition
+        run: |
+          aws ecs describe-task-definition \
+            --task-definition "$TASK_DEFINITION_FAMILY" \
+            --query taskDefinition > task-definition.json
+
+      - name: Render updated task definition (SHA-pinned)
+        id: task-def
+        uses: aws-actions/amazon-ecs-render-task-definition@8d79160660ad39c402a16e5fc7cd2a32e8f7d6b7 # v1
+        with:
+          task-definition: task-definition.json
+          container-name: ${{ env.CONTAINER_NAME }}
+          image: ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}
+
+      - name: Trigger ECS rollout (non-blocking, monitored below, SHA-pinned)
+        uses: aws-actions/amazon-ecs-deploy-task-definition@a00d4d57ac0de1a99b39fe469f3d898d38717c2b # v2
+        with:
+          task-definition: ${{ steps.task-def.outputs.task-definition }}
+          service: ${{ env.ECS_SERVICE }}
+          cluster: ${{ env.ECS_CLUSTER }}
+          wait-for-service-stability: false
+
+      - name: Monitor ECS rollout stability with live Slack updates
+        id: monitor
+        timeout-minutes: 10
+        env:
+          DEPLOY_START: ${{ steps.slack-build.outputs.deploy_start }}
+          INIT_DUR: ${{ steps.slack-init.outputs.init_dur }}
+          BUILD_DUR: ${{ steps.slack-build.outputs.build_dur }}
+          SLACK_ENABLED: ${{ vars.SLACK_ENABLED }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL_ID: ${{ vars.SLACK_CHANNEL_ID }}
+          SLACK_TS: ${{ steps.slack.outputs.ts }}
+          TARGET_SERVICE: ${{ env.ECS_SERVICE }}
+          COMMIT_MSG: ${{ steps.commit.outputs.message }}
+        run: |
+          MONITOR_START=$(date +%s)
+          DEPLOY_DUR="$((MONITOR_START - DEPLOY_START))s"
+          echo "deploy_dur=$DEPLOY_DUR" >> "$GITHUB_OUTPUT"
+          LAST_STATUS=""
+
+          notify_rollout() {
+            local icon="$1" detail="$2"
+            PROGRESS_TEXT=$(printf ':white_check_mark: *초기화* : AWS OIDC·ECR 로그인 완료 _(%s)_\n:white_check_mark: *Docker 빌드* : 이미지 빌드·ECR 푸시 완료 _(%s)_\n:white_check_mark: *ECS 배포* : Task Definition 업데이트 완료 _(%s)_\n%s *ECS 안정화* : %s' "$INIT_DUR" "$BUILD_DUR" "$DEPLOY_DUR" "$icon" "$detail") \
+              node .github/scripts/slack-notify.mjs --mode progress
+          }
+
+          notify_rollout ":loading:" "서비스 안정화 대기 중..."
+
+          while true; do
+            ELAPSED=$(( $(date +%s) - MONITOR_START ))
+            if [ "$ELAPSED" -ge 600 ]; then
+              notify_rollout ":warning:" "타임아웃 (10분 초과)"
+              exit 1
+            fi
+
+            SVC_JSON=$(aws ecs describe-services \
+              --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE" \
+              --query 'services[0]' --output json 2>/dev/null || echo '{}')
+            RUNNING=$(echo "$SVC_JSON" | jq '[.deployments[] | select(.status == "PRIMARY")] | .[0].runningCount // 0')
+            DESIRED=$(echo "$SVC_JSON" | jq '[.deployments[] | select(.status == "PRIMARY")] | .[0].desiredCount // 0')
+            ROLLOUT=$(echo "$SVC_JSON" | jq -r '[.deployments[] | select(.status == "PRIMARY")] | .[0].rolloutState // "IN_PROGRESS"')
+            DEPLOY_COUNT=$(echo "$SVC_JSON" | jq '.deployments | length')
+
+            if [ "$ROLLOUT" = "COMPLETED" ]; then
+              echo "monitor_dur=${ELAPSED}s" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if [ "$ROLLOUT" = "FAILED" ]; then
+              notify_rollout ":x:" "롤아웃 실패 _(${ELAPSED}s)_"
+              exit 1
+            fi
+
+            CUR_STATUS="${RUNNING}/${DESIRED}|${DEPLOY_COUNT}"
+            if [ "$CUR_STATUS" != "$LAST_STATUS" ]; then
+              LAST_STATUS="$CUR_STATUS"
+              if [ "$DEPLOY_COUNT" -gt 1 ]; then
+                notify_rollout ":loading:" "새 태스크 배포 중... (${RUNNING}/${DESIRED} RUNNING, 이전 태스크 드레이닝)"
+              else
+                notify_rollout ":loading:" "새 태스크 시작 중... (${RUNNING}/${DESIRED} RUNNING)"
+              fi
+            fi
+            sleep 5
+          done
+
+      - name: Verify live service health
+        run: curl -sfI --max-time 10 "$HEALTH_URL" | head -n 1
+
+      - name: Notify Slack - Deploy Succeeded
+        if: success() && vars.SLACK_ENABLED == 'true'
+        env:
+          TOTAL_START: ${{ steps.target.outputs.total_start }}
+          INIT_DUR: ${{ steps.slack-init.outputs.init_dur }}
+          BUILD_DUR: ${{ steps.slack-build.outputs.build_dur }}
+          DEPLOY_DUR: ${{ steps.monitor.outputs.deploy_dur }}
+          MONITOR_DUR: ${{ steps.monitor.outputs.monitor_dur }}
+          SLACK_ENABLED: ${{ vars.SLACK_ENABLED }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL_ID: ${{ vars.SLACK_CHANNEL_ID }}
+          SLACK_TS: ${{ steps.slack.outputs.ts }}
+          TARGET_SERVICE: ${{ env.ECS_SERVICE }}
+          COMMIT_MSG: ${{ steps.commit.outputs.message }}
+        run: |
+          DIFF=$(( $(date +%s) - TOTAL_START ))
+          TOTAL_DURATION="$((DIFF / 60))분 $((DIFF % 60))초" \
+          PROGRESS_TEXT=$(printf ':white_check_mark: *초기화* : AWS OIDC·ECR 로그인 완료 _(%s)_\n:white_check_mark: *Docker 빌드* : 이미지 빌드·ECR 푸시 완료 _(%s)_\n:white_check_mark: *ECS 배포* : Task Definition 업데이트 완료 _(%s)_\n:white_check_mark: *ECS 안정화* : 서비스 안정화 및 헬스체크 완료 _(%s)_' "$INIT_DUR" "$BUILD_DUR" "$DEPLOY_DUR" "$MONITOR_DUR") \
+            node .github/scripts/slack-notify.mjs --mode success
+
+      - name: Notify Slack - Deploy Failed
+        if: failure() && vars.SLACK_ENABLED == 'true'
+        env:
+          TOTAL_START: ${{ steps.target.outputs.total_start }}
+          SLACK_ENABLED: ${{ vars.SLACK_ENABLED }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL_ID: ${{ vars.SLACK_CHANNEL_ID }}
+          SLACK_TS: ${{ steps.slack.outputs.ts }}
+          TARGET_SERVICE: ${{ env.ECS_SERVICE }}
+          COMMIT_MSG: ${{ steps.commit.outputs.message }}
+          ERROR_DETAIL: '위 Actions 로그 링크에서 실패 원인을 확인하세요.'
+        run: |
+          DIFF=$(( $(date +%s) - TOTAL_START ))
+          TOTAL_DURATION="$((DIFF / 60))분 $((DIFF % 60))초" \
+            node .github/scripts/slack-notify.mjs --mode failure

@@ -1,0 +1,22 @@
+{
+  "name": "801p-skills",
+  "owner": {
+    "name": "801 Planet",
+    "email": "ed@801pla.net"
+  },
+  "metadata": {
+    "description": "Production-grade CI/CD, Cloud, FinOps, and Supply-Chain Security Agent Skills by 801 Planet",
+    "version": "1.0.0"
+  },
+  "plugins": [
+    {
+      "name": "cicd-fast-finops",
+      "description": "Audit and optimize CI/CD pipelines for maximum speed (tsgo, Bun, Turbopack), Blacksmith/GitHub Actions FinOps cost efficiency, 100% SHA-pinned supply-chain hardening, <9s local Git hooks, and live-updating Slack notifications.",
+      "source": "./",
+      "strict": false,
+      "skills": [
+        "./skills/cicd-fast-finops"
+      ]
+    }
+  ]
+}
